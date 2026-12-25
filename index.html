@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="ml">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>മലയാളം സബ്ടൈറ്റിൽ മേക്കർ</title>
+<meta name="description" content="Turn a Malayalam script into timed SRT/VTT subtitles in your browser. Free, offline, open source.">
+<style>
+:root{--bg:#f3f5ef;--panel:#fff;--ink:#17211b;--soft:#56635a;--line:#cfd6cc;--accent:#1b6641;--on:#fff;--now:#fff3bf}
+@media(prefers-color-scheme:dark){:root{--bg:#121814;--panel:#1b231e;--ink:#edf2ec;--soft:#a5b2a8;--line:#38443c;--accent:#7fd3a4;--on:#0d1a13;--now:#4a4220}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.7 "Manjari","Noto Sans Malayalam","Nirmala UI","Malayalam Sangam MN",system-ui,sans-serif}
+main,header{max-width:1080px;margin:auto;padding:0 20px}
+header{padding-top:28px;display:flex;gap:16px;justify-content:space-between;align-items:flex-start}
+h1{font-size:clamp(25px,4.5vw,36px);line-height:1.35;margin:0}
+header p{margin:4px 0 0;color:var(--soft);max-width:60ch}
+main{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:28px;padding-top:24px;padding-bottom:56px}
+main>*{min-width:0}
+label{display:block;font-weight:600;margin-bottom:4px}
+textarea,input[type=text],input[type=number]{width:100%;font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 11px}
+textarea#script{min-height:190px;resize:vertical}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:16px 0}
+.hint{font-size:15px;color:var(--soft);margin:3px 0 0}
+button,.file{font:inherit;font-weight:600;line-height:1.4;min-height:44px;padding:9px 16px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--on)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible,.file:focus-within{outline:3px solid var(--accent);outline-offset:2px}
+.bar{display:flex;flex-wrap:wrap;gap:10px}
+.file{display:inline-block}.file input{position:absolute;opacity:0;width:1px;height:1px}
+#msg{min-height:1.7em;margin:10px 0}
+#msg.err{color:#b3261e}
+@media(prefers-color-scheme:dark){#msg.err{color:#ffb4ab}}
+.stage{position:sticky;top:16px;align-self:start}
+.screen{position:relative;aspect-ratio:9/16;max-height:62vh;margin:0 auto 12px;background:#0b0f0c;border-radius:8px;overflow:hidden}
+.screen video{width:100%;height:100%;object-fit:contain;display:block}
+#cap{position:absolute;left:14px;right:14px;bottom:20%;text-align:center;color:#ffdc4d;font-weight:700;font-size:20px;line-height:1.55;text-shadow:0 0 4px #000,0 2px 3px #000;overflow-wrap:anywhere}
+#clock{position:absolute;top:8px;right:11px;color:#dfe8e1;font-size:14px;font-variant-numeric:tabular-nums}
+.stage .bar{justify-content:center}
+ol{list-style:none;margin:16px 0 0;padding:0}
+li{display:grid;grid-template-columns:32px 104px minmax(0,1fr);gap:8px;align-items:center;padding:6px 4px;border-top:1px solid var(--line)}
+li.now{background:var(--now)}
+li span{color:var(--soft);text-align:right;font-variant-numeric:tabular-nums}
+li input{padding:6px 9px!important}
+@media(max-width:800px){main{grid-template-columns:minmax(0,1fr)}.stage{position:static}.screen{max-height:52vh}header{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<header>
+  <div><h1 data-t="title"></h1><p data-t="sub"></p></div>
+  <button id="lang" type="button"></button>
+</header>
+<main>
+  <section>
+    <label for="script" data-t="script"></label>
+    <textarea id="script"></textarea>
+    <div class="row">
+      <div><label for="dur" data-t="dur"></label><input id="dur" type="text" value="0:30" autocomplete="off"><p class="hint" data-t="durHint"></p></div>
+      <div><label for="max" data-t="max"></label><input id="max" type="number" min="8" max="60" value="22"><p class="hint" data-t="maxHint"></p></div>
+    </div>
+    <div class="bar">
+      <button id="make" class="main" type="button" data-t="make"></button>
+      <button id="srt" type="button" disabled data-t="srt"></button>
+      <button id="vtt" type="button" disabled data-t="vtt"></button>
+    </div>
+    <p id="msg" role="status"></p>
+    <ol id="list"></ol>
+  </section>
+  <aside class="stage">
+    <div class="screen"><video id="video" playsinline hidden></video><div id="clock">0:00.0</div><div id="cap"></div></div>
+    <div class="bar">
+      <label class="file"><span data-t="pick"></span><input id="file" type="file" accept="video/*,audio/*"></label>
+      <button id="play" type="button" disabled></button>
+      <button id="tap" type="button" disabled></button>
+    </div>
+    <p class="hint" data-t="tapHint"></p>
+  </aside>
+</main>
+
+<script id="core">
+// Pure functions: no DOM access, so they can be tested in Node.
+const graphemes = s => typeof Intl !== 'undefined' && Intl.Segmenter
+  ? [...new Intl.Segmenter('ml', {granularity: 'grapheme'}).segment(s)].length
+  : [...s.replace(/\p{M}/gu, '')].length;
+
+function splitScript(text, max) {
+  const out = [];
+  for (const para of text.split(/\r?\n/)) {
+    for (const sentence of para.trim().split(/(?<=[.!?।…]["'”’)]*)\s+/)) {
+      const words = sentence.split(/\s+/).filter(Boolean);
+      if (!words.length) continue;
+      // Aim for lines of similar length, so that no single word is left over.
+      const total = graphemes(words.join(' '));
+      const target = total / Math.ceil(total / max);
+      let line = '';
+      for (const w of words) {
+        const next = line ? line + ' ' + w : w;
+        const full = graphemes(next) > max;
+        const enough = line && graphemes(line) >= target * 0.9;
+        if (line && (full || enough)) { out.push(line); line = w; }
+        else line = next;
+      }
+      out.push(line);
+    }
+  }
+  return out;
+}
+
+function timeLines(lines, totalMs) {
+  const weight = lines.map(l => Math.max(4, graphemes(l)) +
+    (/[.!?।…]["'”’)]*$/.test(l) ? 4 : /[,;:]$/.test(l) ? 2 : 0));
+  const sum = weight.reduce((a, b) => a + b, 0);
+  let acc = 0;
+  return lines.map((text, i) => {
+    const start = Math.round(acc / sum * totalMs);
+    acc += weight[i];
+    return {start, end: Math.round(acc / sum * totalMs), text};
+  });
+}
+
+// "90", "1:30", "1:30.5" or "1:02:03" -> milliseconds; NaN when invalid.
+function parseTime(s) {
+  s = String(s).trim().replace(',', '.');
+  if (!/^(\d+:){0,2}\d+(\.\d+)?$/.test(s)) return NaN;
+  return Math.round(s.split(':').reduce((a, p) => a * 60 + Number(p), 0) * 1000);
+}
+const pad = (n, w = 2) => String(n).padStart(w, '0');
+function stamp(ms, sep) {
+  return pad(Math.floor(ms / 3600000)) + ':' + pad(Math.floor(ms / 60000) % 60) + ':' +
+    pad(Math.floor(ms / 1000) % 60) + sep + pad(ms % 1000, 3);
+}
+const shortTime = ms => { const t = Math.round(ms / 10); return Math.floor(t / 6000) + ':' + pad(Math.floor(t / 100) % 60) + '.' + pad(t % 100); };
+const toSrt = cues => cues.map((c, i) => `${i + 1}\r\n${stamp(c.start, ',')} --> ${stamp(c.end, ',')}\r\n${c.text}\r\n`).join('\r\n');
+const toVtt = cues => 'WEBVTT\n\n' + cues.map(c => `${stamp(c.start, '.')} --> ${stamp(c.end, '.')}\n${c.text.replace(/&/g, '&amp;').replace(/</g, '&lt;')}\n`).join('\n');
+</script>
+
+<script>
+const T = {
+  ml: {title:'മലയാളം സബ്ടൈറ്റിൽ മേക്കർ', sub:'സ്ക്രിപ്റ്റ് പേസ്റ്റ് ചെയ്യൂ, സമയം ചേർത്ത സബ്ടൈറ്റിൽ ഫയൽ എടുക്കൂ. നിങ്ങളുടെ വീഡിയോ ഈ ഉപകരണത്തിൽ നിന്ന് പുറത്തുപോകില്ല.', script:'വീഡിയോയിൽ പറയുന്ന സ്ക്രിപ്റ്റ്', dur:'വീഡിയോയുടെ നീളം', durHint:'ഉദാ: 0:45 അല്ലെങ്കിൽ 45', max:'ഒരു വരിയിലെ അക്ഷരങ്ങൾ', maxHint:'Reels-ന് 18 മുതൽ 24 വരെ നല്ലത്', make:'സബ്ടൈറ്റിൽ ഉണ്ടാക്കുക', srt:'SRT ഡൗൺലോഡ്', vtt:'VTT ഡൗൺലോഡ്', pick:'വീഡിയോ ചേർക്കുക', play:'പ്ലേ', pause:'നിർത്തുക', tap:'സമയം ശരിയാക്കുക', next:'അടുത്ത വരി', tapHint:'കൃത്യമായ സമയത്തിന്: "സമയം ശരിയാക്കുക" അമർത്തുക. ഓരോ വരിയും പറഞ്ഞു തുടങ്ങുമ്പോൾ "അടുത്ത വരി" അമർത്തുക.', noText:'ആദ്യം സ്ക്രിപ്റ്റ് പേസ്റ്റ് ചെയ്യുക.', badDur:'വീഡിയോയുടെ നീളം 0:45 എന്ന രീതിയിൽ എഴുതുക.', badFile:'ഈ ഫയൽ തുറക്കാൻ ബ്രൗസറിന് കഴിഞ്ഞില്ല. MP4 ഫയൽ പരീക്ഷിക്കുക.', badTime:'ആ സമയം ശരിയല്ല. മുമ്പത്തെയും അടുത്തതുമായ വരികളുടെ ഇടയിലുള്ള സമയം കൊടുക്കുക.', done:n=>`${n} വരികൾ തയ്യാർ. താഴെ വാക്കുകളും സമയവും മാറ്റാം.`, tapped:'സമയം ശരിയാക്കി. പ്ലേ ചെയ്ത് നോക്കുക.', start:'തുടങ്ങുന്ന സമയം', text:'വരി', other:'English',
+    sample:'നമസ്കാരം കൂട്ടുകാരേ! ഇന്ന് നമ്മൾ പുതിയൊരു കാര്യം പഠിക്കാൻ പോകുന്നു. വീഡിയോയ്ക്ക് മലയാളം സബ്ടൈറ്റിൽ എങ്ങനെ എളുപ്പത്തിൽ ചേർക്കാം എന്ന് നോക്കാം. അവസാനം വരെ കാണണേ!'},
+  en: {title:'Malayalam Subtitle Maker', sub:'Paste your script and get a timed subtitle file. Your video never leaves this device.', script:'Script spoken in the video', dur:'Video length', durHint:'For example 0:45 or 45', max:'Letters per line', maxHint:'18 to 24 suits Reels', make:'Make subtitles', srt:'Download SRT', vtt:'Download VTT', pick:'Add video', play:'Play', pause:'Pause', tap:'Fix timing', next:'Next line', tapHint:'For exact timing, press "Fix timing", then press "Next line" as each line starts being spoken.', noText:'Paste a script first.', badDur:'Write the video length like 0:45.', badFile:'The browser could not open this file. Try an MP4.', badTime:'That time does not fit. Use a time between the lines before and after.', done:n=>`${n} lines ready. Edit words and times below.`, tapped:'Timing updated. Play it to check.', start:'Start time', text:'Line', other:'മലയാളം'}
+};
+const $ = id => document.getElementById(id), video = $('video');
+let lang = 'ml', cues = [], total = 0, hasMedia = false, url, tapAt = -1, simT = 0, simFrom = null, shown = -2;
+
+const now = () => hasMedia ? video.currentTime * 1000 : simFrom === null ? simT : Math.min(total, simT + performance.now() - simFrom);
+const playing = () => hasMedia ? !video.paused : simFrom !== null;
+function pause() { if (hasMedia) video.pause(); else { simT = now(); simFrom = null; } labels(); }
+function play(from) {
+  if (hasMedia) { if (from !== undefined) video.currentTime = from / 1000; video.play().catch(() => say('badFile', 1)); }
+  else { simT = from ?? (now() >= total ? 0 : now()); simFrom = performance.now(); }
+  labels();
+}
+function say(key, err, arg) { const v = T[lang][key]; $('msg').textContent = !key ? '' : arg === undefined ? v : v(arg); $('msg').className = err ? 'err' : ''; }
+function labels() { $('play').textContent = T[lang][playing() ? 'pause' : 'play']; $('tap').textContent = T[lang][tapAt >= 0 ? 'next' : 'tap']; $('tap').className = tapAt >= 0 ? 'main' : ''; }
+function setLang(l) {
+  lang = l; document.documentElement.lang = l;
+  document.querySelectorAll('[data-t]').forEach(e => e.textContent = T[l][e.dataset.t]);
+  $('lang').textContent = T[l].other; document.title = T[l].title; say(''); labels(); render();
+}
+function render() {
+  $('list').replaceChildren(...cues.map((c, i) => {
+    const li = document.createElement('li'), n = document.createElement('span'), t = document.createElement('input'), x = document.createElement('input');
+    n.textContent = i + 1; t.type = x.type = 'text'; t.value = shortTime(c.start); x.value = c.text;
+    t.setAttribute('aria-label', `${T[lang].start} ${i + 1}`); x.setAttribute('aria-label', `${T[lang].text} ${i + 1}`);
+    t.onchange = () => {
+      const v = parseTime(t.value), lo = i ? cues[i - 1].start : -1;
+      if (!(v > lo && v < c.end)) { t.value = shortTime(c.start); return say('badTime', 1); }
+      c.start = v; if (i) cues[i - 1].end = v; t.value = shortTime(v); say('');
+    };
+    x.oninput = () => { c.text = x.value; shown = -2; };
+    li.append(n, t, x); return li;
+  }));
+  $('srt').disabled = $('vtt').disabled = $('play').disabled = $('tap').disabled = !cues.length; shown = -2;
+}
+$('make').onclick = () => {
+  const lines = splitScript($('script').value, Math.min(60, Math.max(8, +$('max').value || 22))), d = parseTime($('dur').value);
+  if (!lines.length) return say('noText', 1);
+  if (!(d > 0)) return say('badDur', 1);
+  pause(); tapAt = -1; simT = 0; if (hasMedia) video.currentTime = 0;
+  total = d; cues = timeLines(lines, d); render(); labels(); say('done', 0, cues.length);
+};
+$('file').onchange = e => {
+  const f = e.target.files[0]; if (!f) return;
+  pause(); tapAt = -1; if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(f); video.src = url; labels();
+};
+video.onloadedmetadata = () => {
+  hasMedia = true; video.hidden = false;
+  if (isFinite(video.duration)) { $('dur').value = shortTime(video.duration * 1000); if ($('script').value.trim()) $('make').click(); }
+  labels();
+};
+video.onerror = () => { if (video.src) { hasMedia = false; video.hidden = true; say('badFile', 1); labels(); } };
+video.onplay = video.onpause = labels;
+$('play').onclick = () => playing() ? pause() : play();
+function endTap() { tapAt = -1; render(); labels(); say('tapped'); }
+$('tap').onclick = () => {
+  if (tapAt < 0) { tapAt = 0; cues[0].start = 0; play(0); return; }
+  const i = tapAt + 1, t = Math.round(now());
+  if (i < cues.length && t > cues[i - 1].start) {
+    cues[i - 1].end = cues[i].start = t; tapAt = i;
+    // Lines not tapped yet share the time that is left, so the file is always valid.
+    const rest = timeLines(cues.slice(i).map(c => c.text), Math.max(total - t, (cues.length - i) * 100));
+    rest.forEach((r, k) => { cues[i + k].start = t + r.start; cues[i + k].end = t + r.end; });
+  }
+  if (tapAt >= cues.length - 1) endTap();
+};
+$('lang').onclick = () => setLang(lang === 'ml' ? 'en' : 'ml');
+function save(name, body, type) {
+  const a = document.createElement('a'), u = URL.createObjectURL(new Blob([body], {type}));
+  a.href = u; a.download = name; document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 1000);
+}
+const filled = () => cues.filter(c => c.text.trim());
+$('srt').onclick = () => save('subtitles.srt', '\ufeff' + toSrt(filled()), 'application/x-subrip');
+$('vtt').onclick = () => save('subtitles.vtt', toVtt(filled()), 'text/vtt');
+(function tick() {
+  const t = now(), i = tapAt >= 0 ? tapAt : cues.findIndex(c => t >= c.start && t < c.end);
+  $('clock').textContent = shortTime(t).slice(0, -1);
+  if (i !== shown) { shown = i; $('cap').textContent = cues[i]?.text ?? ''; [...$('list').children].forEach((li, k) => li.classList.toggle('now', k === i)); }
+  if (!hasMedia && simFrom !== null && t >= total) { pause(); if (tapAt >= 0) endTap(); }
+  if (hasMedia && video.ended && tapAt >= 0) endTap();
+  requestAnimationFrame(tick);
+})();
+$('script').value = T.ml.sample; setLang('ml'); $('make').click();
+</script>
+</body>
+</html>
